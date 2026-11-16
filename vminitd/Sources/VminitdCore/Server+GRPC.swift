@@ -100,16 +100,25 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
                 "usec": "\(request.usec)",
             ])
 
-        let target = Int64(request.sec) * 1_000_000_000 + Int64(request.usec) * 1_000
+        // Reject a malformed timestamp up front (settimeofday would too), so the
+        // slew path below can't act on it.
+        guard (0..<1_000_000).contains(request.usec) else {
+            throw RPCError(code: .invalidArgument, message: "usec \(request.usec) out of range")
+        }
 
         var now = timespec()
         if unsafe clock_gettime(CLOCK_REALTIME, &now) == 0 {
-            let offset = target - (Int64(now.tv_sec) * 1_000_000_000 + Int64(now.tv_nsec))
+            let offset = Self.slewOffsetNs(
+                targetSec: Int64(request.sec),
+                targetUsec: Int64(request.usec),
+                nowSec: Int64(now.tv_sec),
+                nowNsec: Int64(now.tv_nsec)
+            )
             // Small corrections are slewed so the clock never steps backward
             // (stepping on every sync makes realtime non-monotonic whenever the
             // host's timestamp is stale by the time it arrives). Large ones
             // (e.g. the first sync after boot) are stepped.
-            if abs(offset) <= Self.maxSlewOffsetNs && !Self.slewUnsupported.withLock({ $0 }) {
+            if let offset, !Self.slewUnsupported.withLock({ $0 }) {
                 if CZ_slew_clock(offset) == 0 {
                     return .init()
                 }
@@ -2033,6 +2042,19 @@ extension Initd {
     static let maxSlewOffsetNs: Int64 = 500_000_000
     /// Set once adjtimex fails so we stop retrying (and logging) every sync.
     static let slewUnsupported = Mutex(false)
+
+    /// The offset in nanoseconds (target minus now) if it is small enough to slew,
+    /// otherwise nil. Never traps: the seconds delta is computed with overflow
+    /// reporting and checked before any multiplication.
+    static func slewOffsetNs(targetSec: Int64, targetUsec: Int64, nowSec: Int64, nowNsec: Int64) -> Int64? {
+        let (deltaSec, overflow) = targetSec.subtractingReportingOverflow(nowSec)
+        // The offset limit is under a second, so anything beyond 1s can't qualify.
+        guard !overflow, (-1...1).contains(deltaSec) else {
+            return nil
+        }
+        let offset = deltaSec * 1_000_000_000 + (targetUsec * 1_000 - nowNsec)
+        return abs(offset) <= maxSlewOffsetNs ? offset : nil
+    }
 
     func ociAlterations(id: String, ociSpec: inout ContainerizationOCI.Spec) throws {
         guard var process = ociSpec.process else {
