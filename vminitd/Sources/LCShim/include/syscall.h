@@ -125,4 +125,10 @@ typedef struct {
 
 int CZ_statfs(const char *path, CZ_Statfs *out);
 
+// Slews the system clock by `offset_ns` nanoseconds (positive moves the clock
+// forward) using the kernel PLL via adjtimex(2), instead of stepping it.
+// The kernel clamps PLL offsets to +/-500ms. Returns 0 on success, or -1 with
+// errno set (e.g. ENOSYS, EPERM, EINVAL) if the kernel can't do it.
+int CZ_slew_clock(long long offset_ns);
+
 #endif

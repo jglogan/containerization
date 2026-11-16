@@ -15,9 +15,11 @@
  */
 
 #ifdef __linux__
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#include <sys/timex.h>
 #include <unistd.h>
 
 #include "syscall.h"
@@ -68,5 +70,17 @@ int CZ_statfs(const char *path, CZ_Statfs *out) {
   out->f_frsize = (unsigned long long)s.f_frsize;
   out->f_flags = (unsigned long long)s.f_flags;
   return 0;
+}
+
+int CZ_slew_clock(long long offset_ns) {
+  struct timex tx;
+  memset(&tx, 0, sizeof(tx));
+  // Nanosecond offset, PLL phase correction only (frequency held).
+  tx.modes = ADJ_OFFSET | ADJ_STATUS | ADJ_TIMECONST | ADJ_NANO;
+  tx.offset = (long)offset_ns;
+  tx.status = STA_PLL | STA_FREQHOLD | STA_UNSYNC;
+  tx.constant = 2;
+  // adjtimex returns the clock state (>= 0) on success, -1 on error.
+  return adjtimex(&tx) == -1 ? -1 : 0;
 }
 #endif

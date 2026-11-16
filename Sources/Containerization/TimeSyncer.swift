@@ -35,31 +35,39 @@ actor TimeSyncer {
 
         self.context = context
         self.task = Task {
+            // Sync immediately so the guest's boot-time clock offset is
+            // corrected before the first interval elapses.
+            await self.sync(context: context)
+
             while true {
                 do {
-                    do {
-                        try await Task.sleep(for: interval)
-                    } catch {
-                        return
-                    }
-
-                    guard !paused else {
-                        continue
-                    }
-
-                    var timeval = timeval()
-                    guard gettimeofday(&timeval, nil) == 0 else {
-                        throw POSIXError.fromErrno()
-                    }
-
-                    try await context.setTime(
-                        sec: Int64(timeval.tv_sec),
-                        usec: Int32(timeval.tv_usec)
-                    )
+                    try await Task.sleep(for: interval)
                 } catch {
-                    self.logger?.error("failed to sync time with guest agent: \(error)")
+                    return
                 }
+
+                guard !self.paused else {
+                    continue
+                }
+
+                await self.sync(context: context)
             }
+        }
+    }
+
+    private func sync(context: Vminitd) async {
+        do {
+            var timeval = timeval()
+            guard gettimeofday(&timeval, nil) == 0 else {
+                throw POSIXError.fromErrno()
+            }
+
+            try await context.setTime(
+                sec: Int64(timeval.tv_sec),
+                usec: Int32(timeval.tv_usec)
+            )
+        } catch {
+            self.logger?.error("failed to sync time with guest agent: \(error)")
         }
     }
 

@@ -31,6 +31,7 @@ import LCShim
 import Logging
 import NIOCore
 import NIOPosix
+import Synchronization
 import SwiftProtobuf
 import SystemPackage
 
@@ -98,6 +99,31 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
                 "sec": "\(request.sec)",
                 "usec": "\(request.usec)",
             ])
+
+        let target = Int64(request.sec) * 1_000_000_000 + Int64(request.usec) * 1_000
+
+        var now = timespec()
+        if unsafe clock_gettime(CLOCK_REALTIME, &now) == 0 {
+            let offset = target - (Int64(now.tv_sec) * 1_000_000_000 + Int64(now.tv_nsec))
+            // Small corrections are slewed so the clock never steps backward
+            // (stepping on every sync makes realtime non-monotonic whenever the
+            // host's timestamp is stale by the time it arrives). Large ones
+            // (e.g. the first sync after boot) are stepped.
+            if abs(offset) <= Self.maxSlewOffsetNs && !Self.slewUnsupported.withLock({ $0 }) {
+                if CZ_slew_clock(offset) == 0 {
+                    return .init()
+                }
+                // Degrade to stepping if the kernel can't slew (adjtimex
+                // unsupported or not permitted).
+                let error = swiftErrno("adjtimex")
+                Self.slewUnsupported.withLock { $0 = true }
+                log.warning(
+                    "setTime: slew failed, stepping clock",
+                    metadata: [
+                        "error": "\(error)"
+                    ])
+            }
+        }
 
         var tv = timeval(tv_sec: time_t(request.sec), tv_usec: suseconds_t(request.usec))
         guard unsafe settimeofday(&tv, nil) == 0 else {
@@ -2003,6 +2029,11 @@ extension Com_Apple_Containerization_Sandbox_V3_ConfigureHostsRequest {
 }
 
 extension Initd {
+    /// Largest clock offset `setTime` will slew; the kernel PLL clamps to 500ms.
+    static let maxSlewOffsetNs: Int64 = 500_000_000
+    /// Set once adjtimex fails so we stop retrying (and logging) every sync.
+    static let slewUnsupported = Mutex(false)
+
     func ociAlterations(id: String, ociSpec: inout ContainerizationOCI.Spec) throws {
         guard var process = ociSpec.process else {
             throw ContainerizationError(
