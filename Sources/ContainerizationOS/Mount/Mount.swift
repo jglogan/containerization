@@ -330,7 +330,7 @@ extension Mount {
             guard _mount(self.source, target, self.type, UInt(originalFlags), dataString) == 0 else {
                 throw Error.errno(
                     errno,
-                    "failed initial mount source=\(self.source) target=\(target) type=\(self.type) data=\(dataString)"
+                    "failed initial mount source=\(self.source) target=\(target) type=\(self.type)"
                 )
             }
         }

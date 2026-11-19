@@ -20,7 +20,7 @@
 // opt into: any `\(spec)` or `\(process)`, in this repo or downstream, is safe
 // without the author knowing this file exists.
 //
-// Only the two types that own an `env` need conforming. Swift's reflection
+// Only the types that own an `env` or mount options need conforming. Swift's reflection
 // based description uses a nested value's own `description`, so `Spec` and
 // `Hooks` inherit the redaction through the values they hold.
 //
@@ -40,6 +40,18 @@ extension Hook: CustomStringConvertible {
     public var description: String {
         var copy = self
         copy.env = redactingEnvironmentValues(copy.env)
+        return describeFields(of: copy)
+    }
+}
+
+// Mount options carry credentials for some filesystems (for example `password=`
+// for cifs), and the option names alone don't identify them, since other
+// filesystems use other names. The options are omitted entirely; type, source
+// and destination remain.
+extension Mount: CustomStringConvertible {
+    public var description: String {
+        var copy = self
+        copy.options = ["<redacted>"]
         return describeFields(of: copy)
     }
 }

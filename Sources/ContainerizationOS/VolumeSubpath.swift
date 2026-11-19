@@ -57,8 +57,8 @@ public enum VolumeSubpath {
             switch self {
             case .invalid(let subpath, let reason):
                 return "invalid subpath '\(subpath)': \(reason)"
-            case .missing(let options):
-                return "no subpath option in \(options)"
+            case .missing:
+                return "no subpath option in the mount options"
             case .notBind:
                 return "a subpath needs a non-recursive bind mount"
             case .resolve(let subpath, let code):

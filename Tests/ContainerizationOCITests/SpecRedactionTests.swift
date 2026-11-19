@@ -117,4 +117,24 @@ struct SpecRedactionTests {
         #expect(rendered.contains("/bin/sh"))
         #expect(rendered.contains("terminal:"))
     }
+
+    // Mount options can carry credentials, so no rendering of a spec shows them.
+    @Test func interpolatingASpecNeverRendersMountOptions() {
+        let mount = Mount(
+            type: "cifs",
+            source: "//server/share",
+            destination: "/data",
+            options: ["username=alice", "password=\(Self.secret)", "ro"]
+        )
+        let s = Spec(mounts: [mount])
+        for rendered in ["\(s)", "\(mount)", String(describing: s), String(reflecting: s)] {
+            #expect(!rendered.contains(Self.secret))
+            #expect(!rendered.contains("password"))
+            #expect(!rendered.contains("username"))
+            #expect(rendered.contains("//server/share"))
+            #expect(rendered.contains("/data"))
+            #expect(rendered.contains("cifs"))
+        }
+        #expect(mount.options.contains("password=\(Self.secret)"))
+    }
 }
