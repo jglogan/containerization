@@ -28,7 +28,7 @@ actor TimeSyncer {
         self.logger = logger
     }
 
-    func start(context: Vminitd, interval: Duration = .seconds(30)) {
+    func start(context: Vminitd, interval: Duration = .seconds(15)) {
         guard self.task == nil else {
             return
         }

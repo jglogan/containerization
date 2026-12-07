@@ -106,6 +106,13 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             throw RPCError(code: .invalidArgument, message: "usec \(request.usec) out of range")
         }
 
+        var mono = timespec()
+        let monoNs: UInt64 = if unsafe clock_gettime(CLOCK_MONOTONIC, &mono) == 0 {
+            UInt64(mono.tv_sec) * 1_000_000_000 + UInt64(mono.tv_nsec)
+        } else {
+            0
+        }
+
         var now = timespec()
         if unsafe clock_gettime(CLOCK_REALTIME, &now) == 0 {
             let offset = Self.slewOffsetNs(
@@ -118,19 +125,37 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
             // (stepping on every sync makes realtime non-monotonic whenever the
             // host's timestamp is stale by the time it arrives). Large ones
             // (e.g. the first sync after boot) are stepped.
-            if let offset, !Self.slewUnsupported.withLock({ $0 }) {
-                if CZ_slew_clock(offset) == 0 {
+            if let offset {
+                let isOutlier = Self.outlierState.withLock { state in
+                    Self.checkOutlier(offset: offset, monoNs: monoNs, state: &state, log: log)
+                }
+                if isOutlier {
                     return .init()
                 }
-                // Degrade to stepping if the kernel can't slew (adjtimex
-                // unsupported or not permitted).
-                let error = swiftErrno("adjtimex")
-                Self.slewUnsupported.withLock { $0 = true }
-                log.warning(
-                    "setTime: slew failed, stepping clock",
-                    metadata: [
-                        "error": "\(error)"
-                    ])
+
+                if !Self.slewUnsupported.withLock({ $0 }) {
+                    if CZ_slew_clock(offset) == 0 {
+                        return .init()
+                    }
+                    // Degrade to stepping if the kernel can't slew. Only permanently
+                    // disable slewing if unsupported by the kernel (ENOSYS) or not
+                    // permitted (EPERM, e.g. missing CAP_SYS_TIME).
+                    let error = POSIXError(.init(rawValue: errno)!)
+                    if error.code == .EPERM || error.code == .ENOSYS {
+                        Self.slewUnsupported.withLock { $0 = true }
+                        log.warning(
+                            "setTime: slew unsupported by kernel or not permitted, permanently stepping clock",
+                            metadata: [
+                                "error": "\(error)"
+                            ])
+                    } else {
+                        log.warning(
+                            "setTime: slew failed, stepping clock",
+                            metadata: [
+                                "error": "\(error)"
+                            ])
+                    }
+                }
             }
         }
 
@@ -143,6 +168,12 @@ extension Initd: Com_Apple_Containerization_Sandbox_V3_SandboxContext.SimpleServ
                     "error": "\(error)"
                 ])
             throw RPCError(code: .internalError, message: "failed to settimeofday", cause: error)
+        }
+
+        Self.outlierState.withLock { state in
+            state.lastOffsetNs = 0
+            state.lastMonoNs = monoNs
+            state.skippedOutlier = false
         }
 
         return .init()
@@ -2040,8 +2071,67 @@ extension Com_Apple_Containerization_Sandbox_V3_ConfigureHostsRequest {
 extension Initd {
     /// Largest clock offset `setTime` will slew; the kernel PLL clamps to 500ms.
     static let maxSlewOffsetNs: Int64 = 500_000_000
-    /// Set once adjtimex fails so we stop retrying (and logging) every sync.
+    /// Set once adjtimex fails with EPERM or ENOSYS so we stop retrying (and logging) every sync.
     static let slewUnsupported = Mutex(false)
+    /// Outlier threshold: transit delays greater than 20ms behind expected offset are rejected.
+    static let outlierThresholdNs: Int64 = 20_000_000
+
+    struct OutlierState {
+        var lastOffsetNs: Int64?
+        var lastMonoNs: UInt64 = 0
+        var skippedOutlier = false
+    }
+
+    static let outlierState = Mutex(OutlierState())
+
+    /// Computes the expected remaining offset given a prior offset and elapsed monotonic time,
+    /// based on the kernel PLL's decay rate (time constant tau = 16 seconds with tx.constant = 2).
+    static func expectedOffsetNs(lastOffset: Int64, elapsedNs: UInt64) -> Int64 {
+        // If more than 120 seconds have elapsed (e.g. host sleep or VM pause), the slew has fully decayed.
+        guard elapsedNs < 120_000_000_000 else {
+            return 0
+        }
+        let decay = exp(-Double(elapsedNs) / 16_000_000_000.0)
+        return Int64(Double(lastOffset) * decay)
+    }
+
+    /// Determines whether a measured offset is an outlier caused by a transit delay.
+    /// Returns true if the sample is delayed by more than `outlierThresholdNs` (20ms) behind
+    /// the expected offset and updates `state`. At most one consecutive outlier is skipped.
+    static func checkOutlier(
+        offset: Int64,
+        monoNs: UInt64,
+        state: inout OutlierState,
+        log: Logger? = nil
+    ) -> Bool {
+        if let lastOffset = state.lastOffsetNs {
+            let expectedOffset: Int64
+            if state.lastMonoNs > 0 && monoNs > state.lastMonoNs {
+                let elapsedNs = monoNs - state.lastMonoNs
+                expectedOffset = expectedOffsetNs(lastOffset: lastOffset, elapsedNs: elapsedNs)
+            } else {
+                expectedOffset = lastOffset
+            }
+
+            let delayNs = expectedOffset - offset
+            if delayNs > outlierThresholdNs && !state.skippedOutlier {
+                state.skippedOutlier = true
+                log?.warning(
+                    "setTime: rejecting outlier time sample delayed in transit",
+                    metadata: [
+                        "offsetNs": "\(offset)",
+                        "expectedOffsetNs": "\(expectedOffset)",
+                        "delayNs": "\(delayNs)",
+                    ])
+                return true
+            }
+        }
+
+        state.skippedOutlier = false
+        state.lastOffsetNs = offset
+        state.lastMonoNs = monoNs
+        return false
+    }
 
     /// The offset in nanoseconds (target minus now) if it is small enough to slew,
     /// otherwise nil. Never traps: the seconds delta is computed with overflow
